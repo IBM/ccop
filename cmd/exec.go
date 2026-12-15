@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	// "time"
@@ -33,7 +34,15 @@ import (
 	"ccop/util"
 )
 
-const payloadVerion = 1
+// payloadVersion is the exec payload format version. It must match PAYLOAD_VERSION in the
+// agent's cc-op crate; the agent rejects any other value.
+//
+// Version 2:
+//   - The pod name and namespace are no longer in the payload or the AAD. Pod identity is
+//     bound through the agent's receiver key, which credgen derives from the attested
+//     initdata (name and ns).
+//   - The timestamp is in nanoseconds (it was seconds).
+const payloadVersion = 2
 
 // ttyExitError is returned by interactiveTty when the remote shell exits with
 // a non-zero code.  The code is extracted from kubectl's plain-text
@@ -47,8 +56,6 @@ func (e *ttyExitError) Error() string {
 type PayloadMessage struct {
 	Type            string `msgpack:"type"` // Type "E" for ConfStruct
 	Version         uint8  `msgpack:"version"`
-	NameSpace       string `msgpack:"namespace"`
-	PodName         string `msgpack:"podname"`
 	ContainerName   string `msgpack:"containername"`
 	TimeStamp       uint64 `msgpack:"timestamp"`
 	EncapsulatedKey []byte `msgpack:"encapsulatedkey"` // When you writeout it is a string!
@@ -93,18 +100,10 @@ Examples:
   # Also note, do not surround your command and its flags/arguments with quotes
   # unless that is how you would execute it normally (i.e., do ls -t /usr, not "ls -t /usr")
   ccop exec mypod -i -t -- ls -t /usr
-  
-  # Get output from running 'date' command from the first pod of the deployment mydeployment, using
-the first container by default
-  ccop exec deploy/mydeployment -- date
-  
-  # Get output from running 'date' command from the first pod of the service myservice, using the
-first container by default
-  ccop exec svc/myservice -- date
 `,
 		Run: func(cmd *cobra.Command, args []string) {
 			if len(args) < 2 {
-				fmt.Println("error: pod, type/name or --filename must be specified")
+				fmt.Println("error: pod name and a command must be specified")
 				fmt.Println("usage: exec POD [flags] -- COMMAND")
 				os.Exit(1)
 			}
@@ -115,6 +114,15 @@ first container by default
 			if err := util.CheckCCOPEnabled(cliNameSpace, cliPodName, ""); err != nil {
 				log.Fatalf("error: %v", err)
 			}
+
+			if cliContainerName == "" {
+				cname, err := util.GetContainerName(cliNameSpace, cliPodName)
+				if err != nil {
+					log.Fatalf("error: %v", err)
+				}
+				cliContainerName = cname
+			}
+
 			containerCmd := args[1:]
 			processCmdExec(containerCmd)
 			//fmt.Println("=== PROGRAM EXITING ===")
@@ -126,7 +134,7 @@ func init() {
 	rootCmd.AddCommand(execCmd)
 	execCmd.PersistentFlags().StringVar(&cliPrivateFile, "privkey", "", "(Optional) User private key file (PEM) for HPKE authenticated encryption")
 	execCmd.PersistentFlags().StringVar(&cliPubKeyCertFile, "pubkeycert", "", "(Optional) Agent public key certificate file (PEM) for HPKE authenticated encryption")
-	execCmd.PersistentFlags().StringVarP(&cliContainerName, "container", "c", "", "Container name or ID")
+	execCmd.PersistentFlags().StringVarP(&cliContainerName, "container", "c", "", "Container name")
 	execCmd.PersistentFlags().StringVarP(&cliNameSpace, "namespace", "n", "default", "Namespace scope")
 	execCmd.PersistentFlags().BoolVarP(&cliStdin, "stdin", "i", false, "Pass stdin to the container")
 	execCmd.PersistentFlags().BoolVarP(&cliTty, "tty", "t", false, "Stdin is a TTY")
@@ -301,7 +309,8 @@ func interactive(payloadB64 string, sealer hpke.Sealer) error {
 	if err != nil {
 		return fmt.Errorf("failed to create AES-GCM block cipher (stdout decrypt): %v", err)
 	}
-	gcm_stderr, err := util.AESGcmBlock(channelKeys.DecryptKey)
+
+	gcm_stderr, err := util.AESGcmBlock(channelKeys.ErrorKey)
 	if err != nil {
 		return fmt.Errorf("failed to create AES-GCM block cipher (stderr decrypt): %v", err)
 	}
@@ -316,8 +325,15 @@ func interactive(payloadB64 string, sealer hpke.Sealer) error {
 	// closing, so the select below can distinguish clean-drain from aborted-drain.
 	stdoutDone := make(chan error, 1)
 
-	// Closed by the stderr goroutine when the agent completion frame arrives.
+	// Receives the outcome of the stderr goroutine exactly once, when it has finished
+	// reading the stream: nil = drained cleanly, non-nil = aborted. Unlike
+	// stderrGotCompletion, this means "every stderr frame has been handled".
+	stderrDone := make(chan error, 1)
+
+	// Closed by the stderr goroutine when the first verified agent frame arrives.
+	// It only means the agent has finished; more stderr frames may still be pending.
 	stderrGotCompletion := make(chan struct{})
+	var completionOnce sync.Once
 
 	// Helper to report first error
 	reportErr := func(err error) {
@@ -395,79 +411,43 @@ func interactive(payloadB64 string, sealer hpke.Sealer) error {
 
 		// sendDone signals the main goroutine: nil = clean drain, non-nil = aborted.
 		// We send exactly once; the channel is buffered so this never blocks.
-		sendDone := func(err error) { stdoutDone <- err }
+		// A fatal error is also reported on errCh so the main select wakes up and
+		// returns it. A clean EOF is not: it must not end the session before the
+		// child's exit status is known.
+		sendDone := func(err error) {
+			stdoutDone <- err
+			if err != nil {
+				reportErr(err)
+			}
+		}
 
-		var hdr [4]byte
 		reader := bufio.NewReaderSize(stdoutPipe, 65536)
 		var lastSeq uint32 = 0
 
+		// Every byte on this stream must belong to an authenticated frame: there is no
+		// magic and no plaintext fallback, so injected or truncated data is an error.
 		for {
-			_, err := io.ReadFull(reader, hdr[:])
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				sendDone(nil) // clean end of stream
+			// A clean end of stream is EOF exactly on a frame boundary.
+			if _, err := reader.Peek(1); err != nil {
+				if err == io.EOF {
+					sendDone(nil)
+				} else {
+					sendDone(fmt.Errorf("stdout: read: %w", err))
+				}
 				return
 			}
+
+			plaintext, seq, err := readFrame(reader, gcm_stdout, lastSeq)
 			if err != nil {
-				sendDone(fmt.Errorf("stdout: header read: %w", err))
+				sendDone(fmt.Errorf("stdout: %w", err))
 				return
 			}
+			// Advance the counter only after the frame authenticated.
+			lastSeq = seq
 
-			if bytes.Equal(hdr[:], magic[:]) {
-				// Read the 8-byte frame header: length(4B) | seq(4B).
-				var frameHdr [8]byte
-				_, err = io.ReadFull(reader, frameHdr[:])
-				if err != nil {
-					sendDone(fmt.Errorf("stdout: frame header read: %w", err))
-					return
-				}
-
-				length := binary.BigEndian.Uint32(frameHdr[:4])
-				seq := binary.BigEndian.Uint32(frameHdr[4:])
-
-				// Replay / reorder detection (pre-crypto).
-				if seq <= lastSeq {
-					sendDone(fmt.Errorf("stdout: replay/reorder seq=%d last=%d", seq, lastSeq))
-					return
-				}
-
-				payload := make([]byte, length)
-				_, err = io.ReadFull(reader, payload)
-				if err != nil {
-					sendDone(fmt.Errorf("stdout: payload read (seq=%d, length=%d): %w", seq, length, err))
-					return
-				}
-
-				nonce := payload[:12]
-
-				// Cross-check: nonce[8:12] must match header seq.
-				if binary.BigEndian.Uint32(nonce[8:]) != seq {
-					sendDone(fmt.Errorf("stdout: nonce/seq mismatch seq=%d nonce_seq=%d", seq, binary.BigEndian.Uint32(nonce[8:])))
-					return
-				}
-				lastSeq = seq
-
-				ciphertextTag := payload[12:]
-				plaintext, err := gcm_stdout.Open(nil, nonce, ciphertextTag, frameHdr[:])
-				if err != nil {
-					sendDone(fmt.Errorf("stdout: decrypt (seq=%d): %w", seq, err))
-					return
-				}
-
-				if _, werr := os.Stdout.Write(plaintext); werr != nil {
-					sendDone(fmt.Errorf("stdout: write (seq=%d): %w", seq, werr))
-					return
-				}
-			} else {
-				line, err := reader.ReadString('\n')
-				if err != nil && err != io.EOF {
-					sendDone(fmt.Errorf("stdout: non-magic line read: %w", err))
-					return
-				}
-				msg := append(hdr[:], line...)
-				if _, werr := os.Stdout.Write(msg); werr != nil {
-					sendDone(fmt.Errorf("stdout: non-magic write: %w", werr))
-					return
-				}
+			if _, werr := os.Stdout.Write(plaintext); werr != nil {
+				sendDone(fmt.Errorf("stdout: write (seq=%d): %w", seq, werr))
+				return
 			}
 		}
 	}()
@@ -475,80 +455,78 @@ func interactive(payloadB64 string, sealer hpke.Sealer) error {
 	go func() {
 		defer stderrPipe.Close()
 
-		var hdr [4]byte
-		reader := bufio.NewReader(stderrPipe)
+		// serr is the outcome sent on stderrDone when this goroutine exits. Fatal
+		// errors are also reported on errCh to wake the main select.
+		var serr error
+		defer func() { stderrDone <- serr }()
+		fail := func(err error) {
+			serr = err
+			reportErr(err)
+		}
+
+		reader := bufio.NewReaderSize(stderrPipe, 65536)
+		// stderr has its own key (ErrorKey) and its own sequence counter, so its frames
+		// cannot be accepted on the stdout stream, and the reverse.
 		var lastSeq uint32 = 0
+
 		for {
-			_, err := io.ReadFull(reader, hdr[:])
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return
-			}
+			// kubectl writes its own plaintext diagnostics to this stream too, so agent
+			// frames are marked with the magic. Peek so that nothing is consumed before
+			// the decision is made.
+			hdr, err := reader.Peek(len(magic))
 			if err != nil {
-				reportErr(fmt.Errorf("stderr: header read: %v", err))
-				return
+				if err == io.EOF && len(hdr) > 0 && bytes.HasPrefix(magic[:], hdr) {
+					// EOF inside the frame marker: a truncated agent frame, not a
+					// kubectl diagnostic.
+					fail(fmt.Errorf("stderr: incomplete frame marker (%d of %d bytes)", len(hdr), len(magic)))
+					return
+				}
+				if len(hdr) > 0 {
+					fmt.Fprintf(os.Stderr, "kubectl stderr: %s", hdr)
+				}
+				if err != io.EOF {
+					fail(fmt.Errorf("stderr: header read: %w", err))
+				}
+				return // end of stream
 			}
 
-			if bytes.Equal(hdr[:], magic[:]) {
-				// Read the 8-byte frame header: length(4B) | seq(4B).
-				var frameHdr [8]byte
-				_, err = io.ReadFull(reader, frameHdr[:])
+			if bytes.Equal(hdr, magic[:]) {
+				_, _ = reader.Discard(len(magic))
+
+				plaintext, seq, err := readFrame(reader, gcm_stderr, lastSeq)
 				if err != nil {
-					reportErr(fmt.Errorf("stderr: frame header read: %w", err))
+					fail(fmt.Errorf("stderr: %w", err))
+					return
+				}
+				// Advance the counter only after the frame authenticated.
+				lastSeq = seq
+
+				if _, werr := os.Stderr.Write(plaintext); werr != nil {
+					fail(fmt.Errorf("stderr: write (seq=%d): %w", seq, werr))
 					return
 				}
 
-				length := binary.BigEndian.Uint32(frameHdr[:4])
-				seq := binary.BigEndian.Uint32(frameHdr[4:])
-
-				// Replay / reorder detection (pre-crypto).
-				if seq <= lastSeq {
-					reportErr(fmt.Errorf("stderr: replay/reorder seq=%d last=%d", seq, lastSeq))
-					return
-				}
-
-				payload := make([]byte, length)
-				_, err = io.ReadFull(reader, payload)
-				if err != nil {
-					reportErr(fmt.Errorf("stderr: payload read (seq=%d, length=%d): %v", seq, length, err))
-					return
-				}
-
-				nonce := payload[:12]
-
-				// Cross-check: nonce[8:12] must match header seq.
-				if binary.BigEndian.Uint32(nonce[8:]) != seq {
-					reportErr(fmt.Errorf("stderr: nonce/seq mismatch seq=%d nonce_seq=%d", seq, binary.BigEndian.Uint32(nonce[8:])))
-					return
-				}
-				//lastSeq = seq
-				_ = seq
-
-				ciphertextTag := payload[12:]
-				plaintext, err := gcm_stderr.Open(nil, nonce, ciphertextTag, frameHdr[:])
-				if err != nil {
-					reportErr(fmt.Errorf("stderr: decrypt (seq=%d): %v", seq, err))
-					return
-				}
-
-				_, _ = os.Stderr.Write(plaintext) // #nosec G104
-				// Signal that the agent completion frame arrived. The main
-				// goroutine will drain stdout fully before killing kubectl.
-				close(stderrGotCompletion)
-				return
+				// A verified stderr frame from the agent tells the main goroutine that the
+				// agent has finished. The main goroutine still waits for stderrDone, so
+				// later frames are not lost. Close the channel only once: the agent can
+				// send more than one stderr frame.
+				completionOnce.Do(func() { close(stderrGotCompletion) })
 			} else {
-				line, err := reader.ReadString('\n')
-				if err != nil && err != io.EOF {
-					reportErr(fmt.Errorf("stderr: reading text message %v", err))
-					return
-				}
-				msg := append(hdr[:], []byte(line)...)
 				// Plain-text kubectl stderr (e.g. warnings, informational messages).
 				// Write it to our own stderr for visibility but do NOT treat it as a
-				// fatal error — aborting the transfer here would truncate the stdout
-				// stream and corrupt the copied file.  Only a magic completion/error
-				// frame from the agent should decide the outcome of the session.
-				fmt.Fprintf(os.Stderr, "kubectl stderr: %s", msg)
-				// continue reading
+				// fatal error: aborting here would truncate the stdout stream and
+				// corrupt the copied file. Only a verified frame from the agent
+				// decides the outcome of the session.
+				line, err := reader.ReadString('\n')
+				if line != "" {
+					fmt.Fprintf(os.Stderr, "kubectl stderr: %s", line)
+				}
+				if err != nil {
+					if err != io.EOF {
+						fail(fmt.Errorf("stderr: non-magic line read: %w", err))
+					}
+					return
+				}
 			}
 		}
 	}()
@@ -576,32 +554,44 @@ func interactive(payloadB64 string, sealer hpke.Sealer) error {
 	//   nil  = goroutine drained all frames cleanly (clean EOF)
 	//   err  = goroutine aborted mid-stream (read/write/decrypt error)
 	//
-	// We must always wait for stdoutDone before returning so the caller
-	// knows all writes to os.Stdout are complete (or failed).
+	// We must always wait for stdoutDone and stderrDone before returning so the
+	// caller knows all writes to os.Stdout and os.Stderr are complete (or failed).
 	waitStdout := func() error { return <-stdoutDone }
+	waitStderr := func() error { return <-stderrDone }
 
 	select {
 	case <-stderrGotCompletion:
 		// Agent signaled done — all stdout frames are in the pipe.
-		// Wait for the goroutine to drain them, then tidy up.
+		// Wait for the stdout goroutine to drain them, then kill kubectl. Killing it
+		// closes its stderr, so the stderr goroutine reaches EOF; wait for it so
+		// every verified frame is written and a later frame error is returned.
 		drainErr := waitStdout()
 		_ = cmd.Process.Kill()
-		return drainErr
+		stderrErr := waitStderr()
+		if drainErr != nil {
+			return drainErr
+		}
+		return stderrErr
 
 	case err := <-errCh:
-		// A goroutine hit an error. Kill kubectl and wait for the stdout
-		// goroutine to finish (it may have already sent on stdoutDone).
+		// A goroutine hit an error. Kill kubectl and wait for both reader
+		// goroutines to finish (they may have already sent on their channels).
 		_ = cmd.Process.Kill()
-		_ = waitStdout() // drain result; the errCh error is the real one
+		_ = waitStdout() // drain results; the errCh error is the real one
+		_ = waitStderr()
 		return err
 
 	case err := <-done:
-		// kubectl exited on its own; drain stdout before returning.
+		// kubectl exited on its own; drain stdout and stderr before returning.
 		drainErr := waitStdout()
+		stderrErr := waitStderr()
 		if err != nil {
 			return err
 		}
-		return drainErr
+		if drainErr != nil {
+			return drainErr
+		}
+		return stderrErr
 	}
 }
 
@@ -923,9 +913,7 @@ func getHPKEPayload(cmdargs []string, senderPrivKeyFilename string, recvPubKeyFi
 		var aad util.AAD
 		var partyCtx *util.PartyContext
 
-		aad.Version = payloadVerion
-		aad.NameSpace = cliNameSpace
-		aad.PodName = cliPodName
+		aad.Version = payloadVersion
 		aad.ContainerName = cliContainerName
 		aad.Timestamp = util.GetTimeStamp()
 
@@ -951,8 +939,7 @@ func getHPKEPayload(cmdargs []string, senderPrivKeyFilename string, recvPubKeyFi
 			return nil, nil, err
 		}
 
-		item := PayloadMessage{Type: "C", Version: aad.Version, NameSpace: cliNameSpace, PodName: cliPodName, ContainerName: cliContainerName,
-			TimeStamp: aad.Timestamp, EncapsulatedKey: partyCtx.Message.EncapsulatedKey, Ciphertext: partyCtx.Message.Ciphertext}
+		item := PayloadMessage{Type: "C", Version: aad.Version, ContainerName: aad.ContainerName, TimeStamp: aad.Timestamp, EncapsulatedKey: partyCtx.Message.EncapsulatedKey, Ciphertext: partyCtx.Message.Ciphertext}
 
 		payloadstruct, err := msgpack.Marshal(item)
 		if err == nil {
@@ -966,16 +953,6 @@ func getHPKEPayload(cmdargs []string, senderPrivKeyFilename string, recvPubKeyFi
 
 func serializeCommandArgs(args []string) ([]byte, error) {
 	return msgpack.Marshal(args)
-}
-
-// Deserialize (receiver side)
-func deserializeCommandArgs(data []byte) ([]string, error) {
-	var args []string
-	err := msgpack.Unmarshal(data, &args)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal command args: %w", err)
-	}
-	return args, nil
 }
 
 func displayPacked(data []byte) {
@@ -1000,4 +977,58 @@ func writeFull(w io.Writer, buf []byte) error {
 		total += n
 	}
 	return nil
+}
+
+// Bounds on the length field of an agent -> client frame, which is read before the frame is
+// authenticated. The minimum is nonce(12) + tag(16). The maximum stops a forged length from
+// forcing a huge allocation; the shim reads the agent in 32 KiB chunks, so real frames are
+// far smaller.
+const (
+	minFrameLen = 12 + 16
+	maxFrameLen = 1 << 20
+)
+
+// readFrame reads and authenticates one agent -> client frame from r:
+//
+//	length(4B BE) | seq(4B BE) | nonce(12B: random(8B) | seq(4B BE)) | ciphertext+tag
+//
+// The 8-byte length|seq header is the AAD. The frame's seq must be greater than lastSeq. It
+// returns the plaintext and the frame's seq; the caller advances its counter only after this
+// succeeds, so an unauthenticated frame never consumes a sequence number.
+func readFrame(r io.Reader, aead cipher.AEAD, lastSeq uint32) ([]byte, uint32, error) {
+	var hdr [8]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, 0, fmt.Errorf("frame header read: %w", err)
+	}
+
+	length := binary.BigEndian.Uint32(hdr[:4])
+	seq := binary.BigEndian.Uint32(hdr[4:])
+
+	if length < minFrameLen || length > maxFrameLen {
+		return nil, 0, fmt.Errorf("invalid frame length %d (seq=%d)", length, seq)
+	}
+
+	// Replay / reorder detection (pre-crypto).
+	if seq <= lastSeq {
+		return nil, 0, fmt.Errorf("replay/reorder seq=%d last=%d", seq, lastSeq)
+	}
+
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, 0, fmt.Errorf("payload read (seq=%d, length=%d): %w", seq, length, err)
+	}
+
+	nonce := payload[:12]
+
+	// Cross-check: nonce[8:12] must match header seq.
+	if nonceSeq := binary.BigEndian.Uint32(nonce[8:]); nonceSeq != seq {
+		return nil, 0, fmt.Errorf("nonce/seq mismatch seq=%d nonce_seq=%d", seq, nonceSeq)
+	}
+
+	plaintext, err := aead.Open(nil, nonce, payload[12:], hdr[:])
+	if err != nil {
+		return nil, 0, fmt.Errorf("decrypt (seq=%d): %w", seq, err)
+	}
+
+	return plaintext, seq, nil
 }

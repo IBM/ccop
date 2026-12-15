@@ -84,7 +84,7 @@ Additionally, per-session stream keys are derived from the same HPKE context and
    ```
 
 
-- Create initdata with an agent policy that blocks all exec operations and a ccop config file (`ccop.toml`) containing the user's public certificate (`auth_cert`). The embedded config file enables cc-op for the workload.
+- Create initdata with a default agent policy and a ccop config file (`ccop.toml`) containing the user's public certificate (`auth_cert`). The embedded config file enables cc-op for the workload.
 
    > [!NOTE]
    > The initdata must also specify the pod's `name` and `ns` (namespace). The credential generator plugin (`credgen`) uses them to verify that a credential request comes from the pod that owns them. They must match the pod's `metadata.name` and namespace.
@@ -104,10 +104,7 @@ Additionally, per-session stream keys are derived from the same HPKE context and
    default CreateContainerRequest := true
    default CreateSandboxRequest := true
    default DestroySandboxRequest := true
-
-   # Block exec by default
-   default ExecProcessRequest := false
-
+   default ExecProcessRequest := true 
    default GetMetricsRequest := true
    default GetOOMEventRequest := true
    default GuestDetailsRequest := true
@@ -225,11 +222,17 @@ Additionally, per-session stream keys are derived from the same HPKE context and
    bin   dev   etc   home  lib   proc  root  sys   tmp   usr   var
    ```
 
+> [!NOTE]
+> ccop protects the confidentiality and integrity of the command, its input and its output, but it does not guarantee that the output is complete. The host can cut the output short and the client will see a normal end of stream, so a truncated result can look like a complete one. If you need to be sure, verify the result yourself, for example by printing a checksum from inside the command (`sha256sum file`) and comparing it.
+
 ## Test kubectl cp use case
 `ccop cp` copies files and directories to and from a pod, using the same keys and pod certificate as `ccop exec`. The pod above and its `./receiver.crt` can be reused.
 
 > [!IMPORTANT]
 > `ccop cp` requires the `sh` and `tar` binaries in the container image; it fails if they are not present.
+
+> [!NOTE]
+> As with `ccop exec`, ccop does not guarantee that a copy is complete. A copy that the host cut short may not be reported as an error. Verify important files, for example by comparing a checksum of the source and the copy.
 
 - Copy a local file into the pod
    ```
@@ -311,4 +314,6 @@ Checks whether a pod's initdata contains a `ccop.toml` with an `auth_cert`.
 - Support for other command-specific options: `-f`, `-q`, and `--pod-running-timeout`
 - Support for overriding any command inherited option 
 - Support for `attach` and `logs` is planned for follow-on release(s)
+- Support for `exec` on `deploy/NAME` and `svc/NAME` targets: resolve the deployment or service to one of its pods, then run the existing pod checks on that pod. Today `exec` accepts only a pod name
+- Detect truncated output: an authenticated end-of-stream record and contiguous sequence numbers, so that a result cut short by the host is reported as an error
 
