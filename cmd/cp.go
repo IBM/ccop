@@ -20,6 +20,16 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// selfBinary returns the path of the currently running ccop executable so that
+// child invocations use the same binary instead of whatever "ccop" is first in
+// PATH. Falls back to "ccop" (PATH lookup) if the path cannot be determined.
+func selfBinary() string {
+	if p, err := os.Executable(); err == nil {
+		return p
+	}
+	return "ccop"
+}
+
 // Intial command to discovery destination type
 const resolveDestinationScript = `
 case "$1" in
@@ -81,7 +91,7 @@ func init() {
 	rootCmd.AddCommand(cpCmd)
 	cpCmd.PersistentFlags().BoolVarP(&cliDisplay, "display", "d", false, "Display kubectl command line")
 	cpCmd.PersistentFlags().BoolVarP(&cliDry, "dryrun", "", false, "Dry run doesn't invoke kubectl")
-	cpCmd.PersistentFlags().StringVarP(&cliContainerName, "container", "c", "", "Container name or ID")
+	cpCmd.PersistentFlags().StringVarP(&cliContainerName, "container", "c", "", "Container name")
 	cpCmd.PersistentFlags().StringVar(&cliPrivateFile, "privkey", "", "(Optional) User private key file (PEM) for HPKE authenticated encryption")
 	cpCmd.PersistentFlags().StringVar(&cliPubKeyCertFile, "pubkeycert", "", "(Optional) Agent public key certificate file (PEM) for HPKE authenticated encryption")
 }
@@ -221,8 +231,8 @@ func processCmdCpCcop(src string, dst string) {
 				log.Fatal("error: ", err)
 			}
 
-			c1 = exec.Command("ccop", args...) // #nosec G204 -- fixed binary name; args come from validated CLI flags
-			c1.Stderr = os.Stderr              // surface child diagnostics on the terminal
+			c1 = exec.Command(selfBinary(), args...) // #nosec G204 -- fixed binary name; args come from validated CLI flags
+			c1.Stderr = os.Stderr                    // surface child diagnostics on the terminal
 
 			c2 = exec.Command("tar", secondCmd...) // #nosec G204 -- fixed binary name; args come from validated CLI flags
 
@@ -230,8 +240,8 @@ func processCmdCpCcop(src string, dst string) {
 			defer outputFile.Close()
 
 		} else {
-			c1 = exec.Command("ccop", args...)     // #nosec G204
-			c2 = exec.Command("tar", secondCmd...) // #nosec G204
+			c1 = exec.Command(selfBinary(), args...) // #nosec G204
+			c2 = exec.Command("tar", secondCmd...)   // #nosec G204
 			c2.Stdout = os.Stdout
 		}
 
@@ -334,8 +344,8 @@ func processCmdCpCcop(src string, dst string) {
 				return
 			}
 
-			c1 = exec.Command("tar", firstCmd...) // #nosec G204 -- fixed binary name
-			c2 = exec.Command("ccop", args...)    // #nosec G204 -- fixed binary name
+			c1 = exec.Command("tar", firstCmd...)    // #nosec G204 -- fixed binary name
+			c2 = exec.Command(selfBinary(), args...) // #nosec G204 -- fixed binary name
 
 		} else { // Copy file
 			destArgs, err := getDestFileCopy(destination, rdst, randomStr)
@@ -358,8 +368,8 @@ func processCmdCpCcop(src string, dst string) {
 				return
 			}
 
-			c1 = exec.Command("tar", firstCmd...) // #nosec G204 -- fixed binary name
-			c2 = exec.Command("ccop", args...)    // #nosec G204 -- fixed binary name
+			c1 = exec.Command("tar", firstCmd...)    // #nosec G204 -- fixed binary name
+			c2 = exec.Command(selfBinary(), args...) // #nosec G204 -- fixed binary name
 		}
 
 		// Connect c2 output to terminal
@@ -472,7 +482,7 @@ func resolveDestination(podName string, dest string) (string, error) {
 	args = append(args, "sh")
 	args = append(args, dest)
 
-	cmd := exec.Command("ccop", args...) // #nosec G204 -- fixed binary name
+	cmd := exec.Command(selfBinary(), args...) // #nosec G204 -- fixed binary name
 
 	output, err := cmd.Output()
 	if err != nil {

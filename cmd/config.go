@@ -61,7 +61,7 @@ ccop config --prune
 			if len(args) > 0 {
 				cliPodName = args[0] // removes the need for -p flag
 			}
-			processConfig(args)
+			processConfig(cmd, args)
 		},
 	}
 )
@@ -78,7 +78,13 @@ func init() {
 	configCmd.PersistentFlags().StringVar(&cliAdminTokenFile, "admin-token-file", "", "Admin bearer token file for KBS authentication")
 }
 
-func processConfig(cmdargs []string) {
+func processConfig(cmd *cobra.Command, cmdargs []string) {
+
+	// Validate an explicitly supplied token path before any action runs, so a bad
+	// value cannot leave a half-created ~/.ccop behind. Omitting the flag stays valid.
+	if cmd.Flags().Changed("admin-token-file") && cliAdminTokenFile == "" {
+		log.Fatalf("admin-token-file error: path is empty (is the environment variable it comes from set?)")
+	}
 
 	if cliCr {
 		_, err := create()
@@ -107,11 +113,11 @@ func processConfig(cmdargs []string) {
 		}
 	}
 
-	if cliAdminTokenFile != "" {
+	if cmd.Flags().Changed("admin-token-file") {
 		if cliPodName == "" {
 			log.Fatalf("pod error: pod-name required ")
 		}
-		tokenBytes, err := os.ReadFile(cliAdminTokenFile)
+		tokenBytes, err := os.ReadFile(cliAdminTokenFile) // #nosec G304 -- path supplied by trusted CLI flag
 		if err != nil {
 			log.Fatalf("failed to read admin token file %q: %v", cliAdminTokenFile, err)
 		}

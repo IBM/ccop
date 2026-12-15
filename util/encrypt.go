@@ -15,10 +15,13 @@ import (
 	"time"
 )
 
+// GetTimeStamp returns the current time in nanoseconds since the Unix epoch.
+// The agent's replay check compares these values for strict ordering, so the
+// resolution must stay at nanoseconds.
 func GetTimeStamp() uint64 {
 	currentTime := time.Now()
-	timeStamp := currentTime.Unix()
-	return uint64(timeStamp) // #nosec G115 -- time.Unix() is always non-negative
+	timeStamp := currentTime.UnixNano()
+	return uint64(timeStamp) // #nosec G115 -- UnixNano() is non-negative for any date after 1970
 }
 
 func GenerateRandomBytes(size int) []byte {

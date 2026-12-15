@@ -82,28 +82,6 @@ func GetdUserPrivKeyFile(filename string) (string, error) {
 	return userPrivateKey, nil
 }
 
-func GetUserPubKeyFile(filename string) (string, error) {
-	var userPublicKey string
-
-	if filename != "" {
-		// Check for key file
-		_, err := os.Stat(filename)
-
-		if os.IsNotExist(err) {
-			return "", fmt.Errorf("file does not exist: %v", err)
-		}
-		userPublicKey = filename
-	} else {
-		userCfg, err := GetCfgFile()
-
-		if err != nil {
-			return "", fmt.Errorf("error: %v", err)
-		}
-		userPublicKey = userCfg.UserPublicKeyCert
-	}
-	return userPublicKey, nil
-}
-
 func GetRecvPubKeyFile(filename string, ns string, podname string) (string, error) {
 	var recvPubKeyFile string
 
@@ -126,30 +104,6 @@ func GetRecvPubKeyFile(filename string, ns string, podname string) (string, erro
 
 	}
 	return recvPubKeyFile, nil
-}
-
-func GetRecvPriKeyFile(filename string, ns string, podname string) (string, error) {
-	var recvPrivKeyFile string
-
-	if filename != "" {
-		// Check for key file
-		_, err := os.Stat(filename)
-
-		if os.IsNotExist(err) {
-			return "", fmt.Errorf("file does not exist: %v", err)
-		}
-		recvPrivKeyFile = filename
-
-	} else {
-		pubKeyFile, err := getRecvKeyFile(ns, podname, false)
-
-		if err != nil {
-			return "", fmt.Errorf("error: %v", err)
-		}
-		recvPrivKeyFile = *pubKeyFile
-
-	}
-	return recvPrivKeyFile, nil
 }
 
 func GetCfgDir() (*string, error) {

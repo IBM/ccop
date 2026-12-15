@@ -20,8 +20,6 @@ import (
 
 type AAD struct {
 	Version       uint8
-	NameSpace     string
-	PodName       string
 	ContainerName string
 	Timestamp     uint64
 }
@@ -30,8 +28,7 @@ type AAD struct {
 type ChannelKeys struct {
 	EncryptKey []byte // 32 bytes for AES-256
 	DecryptKey []byte // 32 bytes for AES-256
-	EncryptIV  []byte // 12 bytes nonce for AES-GCM
-	DecryptIV  []byte // 12 bytes nonce for AES-GCM
+	ErrorKey   []byte // 32 bytes for AES-256
 }
 type EncryptedMessage struct {
 	EncapsulatedKey []byte // Ephemeral public key
@@ -55,14 +52,6 @@ func EncodeAAD(a AAD) []byte {
 
 	// write version
 	buf.WriteByte(a.Version)
-
-	// write namespace
-	_ = binary.Write(buf, binary.BigEndian, uint16(len(a.NameSpace))) // #nosec G115 G104 -- namespace ≤ 253 chars; bytes.Buffer.Write never errors
-	buf.WriteString(a.NameSpace)
-
-	// write podName
-	_ = binary.Write(buf, binary.BigEndian, uint16(len(a.PodName))) // #nosec G115 G104 -- pod name ≤ 253 chars; bytes.Buffer.Write never errors
-	buf.WriteString(a.PodName)
 
 	// write containerName
 	_ = binary.Write(buf, binary.BigEndian, uint16(len(a.ContainerName))) // #nosec G115 G104 -- container name ≤ 253 chars; bytes.Buffer.Write never errors
@@ -110,38 +99,6 @@ func HPKEAuthEncryptWithContext(
 	}, nil
 }
 
-// Receiver performs HPKE authenticated encryption and returns context for key derivation
-func HPKEAuthDecryptWithContext(
-	receiverPrivateKey kem.PrivateKey,
-	senderPublicKey kem.PublicKey,
-	encapsulatedKey []byte,
-	ciphertext []byte,
-	aad []byte, // Additional Authenticated Data (must match encryption)
-	info []byte, // Context information (must match encryption)
-) ([]byte, hpke.Opener, error) {
-
-	// Create receiver context in Auth mode
-	receiver, err := HPKEConfig.NewReceiver(receiverPrivateKey, info)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create receiver context: %w", err)
-	}
-
-	// Setup with authentication verification using sender's public key
-	opener, err := receiver.SetupAuth(encapsulatedKey, senderPublicKey)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to setup auth receiver (authentication failed): %w", err)
-	}
-
-	// Open (decrypt and verify) the ciphertext with AAD
-	plaintext, err := opener.Open(ciphertext, aad)
-
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to open ciphertext (decryption/verification failed): %w", err)
-	}
-
-	return plaintext, opener, nil
-}
-
 func DeriveChannelIV(sealer hpke.Sealer) ([]byte, error) {
 	return sealer.Export([]byte("channel-encrypt-iv"), 12), nil
 }
@@ -151,7 +108,7 @@ func DeriveChannelEncryptKey(sealer hpke.Sealer) ([]byte, error) {
 }
 
 func DeriveChannelKeys(sealer hpke.Sealer) (*ChannelKeys, error) {
-	// Export 88 bytes total: 32+32+12+12
+	// Export 96 bytes total: 32+32+32
 	// Context strings differentiate the keys
 
 	// Derive encryption key (sender -> receiver)
@@ -160,33 +117,13 @@ func DeriveChannelKeys(sealer hpke.Sealer) (*ChannelKeys, error) {
 	// Derive decryption key (receiver -> sender)
 	decryptKey := sealer.Export([]byte("channel-decrypt-key"), 32)
 
-	// Derive encryption IV/nonce
-	encryptIV := sealer.Export([]byte("channel-encrypt-iv"), 16)
-
-	// Derive decryption IV/nonce
-	decryptIV := sealer.Export([]byte("channel-decrypt-iv"), 16)
+	// Derive decryption key (receiver -> sender)
+	errorKey := sealer.Export([]byte("channel-error-key"), 32)
 
 	return &ChannelKeys{
 		EncryptKey: encryptKey,
 		DecryptKey: decryptKey,
-		EncryptIV:  encryptIV,
-		DecryptIV:  decryptIV,
-	}, nil
-}
-func DeriveChannelKeysFromOpener(opener hpke.Opener) (*ChannelKeys, error) {
-	// Export same keys using same context strings
-	// Note: In HPKE, both sender and receiver derive the same keys
-	// Receiver swaps operations
-	encryptKey := opener.Export([]byte("channel-decrypt-key"), 32)
-	decryptKey := opener.Export([]byte("channel-encrypt-key"), 32)
-	encryptIV := opener.Export([]byte("channel-decrypt-iv"), 16)
-	decryptIV := opener.Export([]byte("channel-encrypt-iv"), 16)
-
-	return &ChannelKeys{
-		EncryptKey: encryptKey,
-		DecryptKey: decryptKey,
-		EncryptIV:  encryptIV,
-		DecryptIV:  decryptIV,
+		ErrorKey:   errorKey,
 	}, nil
 }
 

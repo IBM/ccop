@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -28,6 +29,9 @@ func (b *IntBytes) UnmarshalJSON(data []byte) error {
 	}
 	*b = make([]byte, len(ints))
 	for i, v := range ints {
+		if v < 0 || v > math.MaxUint8 {
+			return fmt.Errorf("IntBytes: element %d out of byte range: %d", i, v)
+		}
 		(*b)[i] = byte(v)
 	}
 	return nil

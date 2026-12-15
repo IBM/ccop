@@ -32,6 +32,11 @@ type SinglePod struct {
 		Namespace   string            `json:"namespace"`
 		Annotations map[string]string `json:"annotations"`
 	} `json:"metadata"`
+	Spec struct {
+		Containers []struct {
+			Name string `json:"name"`
+		} `json:"containers"`
+	} `json:"spec"`
 	Status struct {
 		Phase string `json:"phase"`
 	} `json:"status"`
@@ -48,6 +53,44 @@ type PodList struct {
 			Phase string `json:"phase"`
 		} `json:"status"`
 	} `json:"items"`
+}
+
+func GetContainerName(namespace, podName string) (string, error) {
+	args := []string{"get", "pod", podName, "-o", "json"}
+
+	if namespace != "" {
+		args = append(args, "-n", namespace)
+	}
+
+	cmd := exec.Command("kubectl", args...) // #nosec G204
+	output, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("failed to get pod %s: %w", podName, err)
+	}
+
+	var pod SinglePod
+	if err := json.Unmarshal(output, &pod); err != nil {
+		return "", fmt.Errorf("failed to parse pod JSON: %w", err)
+	}
+
+	// Like kubectl, use the default-container annotation only if it names a
+	// container in this pod; a stale name falls back to the first container.
+	if pod.Metadata.Annotations != nil {
+		container, ok := pod.Metadata.Annotations["kubectl.kubernetes.io/default-container"]
+		if ok && container != "" {
+			for _, c := range pod.Spec.Containers {
+				if c.Name == container {
+					return container, nil
+				}
+			}
+		}
+	}
+
+	if len(pod.Spec.Containers) > 0 {
+		return pod.Spec.Containers[0].Name, nil
+	}
+
+	return "", fmt.Errorf("pod %s has no containers", podName)
 }
 
 func CheckCCOPEnabled(nameSpace string, podName string, adminToken string) error {
